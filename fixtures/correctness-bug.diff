@@ -1,0 +1,38 @@
+diff --git a/src/services/EventBusService.ts b/src/services/EventBusService.ts
+new file mode 100644
+index 0000000..1234abc
+--- /dev/null
++++ b/src/services/EventBusService.ts
+@@ -0,0 +1,35 @@
++import EventEmitter from 'events';
++
++export class EventBusService {
++  private static _instance: EventBusService;
++  private emitter: EventEmitter;
++
++  private constructor() {
++    this.emitter = new EventEmitter();
++  }
++
++  static getInstance(): EventBusService {
++    if (!EventBusService._instance) {
++      const instance = new EventBusService();
++      return instance; // BUG: _instance never assigned
++    }
++    return EventBusService._instance;
++  }
++
++  on(event: string, listener: (...args: any[]) => void): void {
++    this.emitter.on(event, listener);
++  }
++
++  emit(event: string, data: any): void {
++    this.emitter.emit(data.type, data);
++  }
++
++  removeAllListeners(): void {
++    this.emitter.removeAllListeners();
++  }
++}
++
++export default EventBusService;

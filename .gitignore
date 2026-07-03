@@ -1,0 +1,8 @@
+.DS_Store
+*.pyc
+__pycache__/
+.env
+/tmp/
+test-results/
+*.log
+.ai-quality-review-cache/

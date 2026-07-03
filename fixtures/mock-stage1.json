@@ -1,0 +1,23 @@
+[
+  {
+    "id": "S1-001",
+    "symbol": "EventBusService.getInstance",
+    "desc": "getInstance() 中实例赋给了局部变量而非静态类属性，每次调用都创建新实例，单例失效",
+    "evidence": "const instance = new EventBusService();\nreturn instance; // _instance 从未被赋值",
+    "category_hint": "architecture"
+  },
+  {
+    "id": "S1-002",
+    "symbol": "EventBusService",
+    "desc": "无配套测试；单例唯一性断言缺失，重构时无安全网",
+    "evidence": "// 整个 EventBusService.ts 无对应测试文件",
+    "category_hint": "coverage"
+  },
+  {
+    "id": "S1-003",
+    "symbol": "EventBusService.emit",
+    "desc": "emit 未处理 data.type 为 undefined 的情况，可能导致静默失效",
+    "evidence": "emitter.emit(data.type, data)",
+    "category_hint": "boundary"
+  }
+]

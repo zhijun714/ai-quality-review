@@ -1,0 +1,20 @@
+{
+  "pass_rate": 0.7,
+  "min_dimension": 2,
+  "ensemble_runs": 1,
+  "deep_ensemble_runs": 3,
+  "ensemble_top_per_dim": 3,
+  "max_turns": 12,
+  "max_budget_usd": 1.0,
+  "escalate_on_critical": true,
+  "standards": {
+    "context": [
+      "AGENTS.md",
+      "docs/code-review.md"
+    ],
+    "dimension_map": {
+      "naming": "docs/naming-conventions.md",
+      "testing": "docs/testing-guide.md"
+    }
+  }
+}

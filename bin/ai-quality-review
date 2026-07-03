@@ -1,0 +1,239 @@
+#!/usr/bin/env bash
+# ai-quality-review — AI code quality review CLI
+# Usage: ai-quality-review review [options] | ai-quality-review check-deps
+# See: ai-quality-review --help
+
+set -euo pipefail
+
+AIQR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SCORE_SH="$AIQR_DIR/engine/scripts/score.sh"
+DETECT_STD_SH="$AIQR_DIR/engine/scripts/score-detect-std.sh"
+
+# ── Help ──────────────────────────────────────────────────────────────────────
+usage() {
+  cat << 'EOF'
+ai-quality-review — AI code quality review
+
+USAGE:
+  ai-quality-review review [options]
+  ai-quality-review check-deps
+
+COMMANDS:
+  review        Run AI code quality review on a git diff
+  check-deps    Check required dependencies
+
+OPTIONS:
+  --diff FILE            Read diff from FILE instead of stdin
+  --config FILE          Config file (default: ai-quality-review.config.json in current dir or ~/.config/ai-quality-review/config.json)
+  --standards-root DIR   Root directory for resolving relative rule file paths (default: current dir)
+  --deep                 Deep mode: two-stage detect-then-standardize (requires --pr-branch or --review-branch)
+  --ensemble N           Number of Stage1 ensemble runs in deep mode (default: from config, or 1)
+  --pr-branch BRANCH     Git branch to review (enables deep mode automatically)
+  --pass-rate RATE       Pass threshold as fraction 0.0-1.0 (default: 0.7 = 70% of possible_max)
+  --repo-root PATH       Root of the git repository (default: auto-detect from cwd)
+  --mock-stage1 FILE     Skip Stage1, use fixture JSON (deep mode testing)
+  --help                 Show this help
+
+EXAMPLES:
+  # Light mode: pipe diff
+  git diff main...HEAD | ai-quality-review review
+
+  # Deep mode: review a PR branch
+  ai-quality-review review --pr-branch feature/my-feature --config ai-quality-review.config.json
+
+  # With custom standards
+  ai-quality-review review --diff changes.patch --standards-root /path/to/project --config ai-quality-review.config.json
+
+  # Test with fixture
+  ai-quality-review review --diff fixtures/correctness-bug.diff --mock-stage1 fixtures/mock-stage1.json
+
+EXIT CODES:
+  0  PASS
+  1  WARNING (quality gate not met)
+  2  ERROR (setup/invocation problem)
+EOF
+}
+
+# ── check-deps ────────────────────────────────────────────────────────────────
+check_deps() {
+  local ok=true
+  echo "Checking ai-quality-review dependencies..."
+  echo ""
+
+  # Required
+  for dep in bash python3 jq; do
+    if command -v "$dep" >/dev/null 2>&1; then
+      echo "  ✅ $dep: $(command -v "$dep")"
+    else
+      echo "  ❌ $dep: NOT FOUND (required)"
+      ok=false
+    fi
+  done
+
+  # claude CLI
+  if command -v claude >/dev/null 2>&1; then
+    echo "  ✅ claude CLI: $(command -v claude)"
+  else
+    echo "  ❌ claude CLI: NOT FOUND (required for live review; not needed for --mock-* tests)"
+    ok=false
+  fi
+
+  # Optional
+  if command -v codegraph >/dev/null 2>&1; then
+    echo "  ✅ codegraph: $(command -v codegraph) (optional — enables deep symbol analysis)"
+  else
+    echo "  ⚠️  codegraph: not found (optional — install for deeper analysis)"
+  fi
+
+  echo ""
+  if [[ "$ok" == "true" ]]; then
+    echo "All required dependencies found."
+    exit 0
+  else
+    echo "Some required dependencies are missing. Install them and retry."
+    exit 2
+  fi
+}
+
+# ── Parse args ────────────────────────────────────────────────────────────────
+COMMAND="${1:-}"
+shift 2>/dev/null || true
+
+case "$COMMAND" in
+  --help|-h|help) usage; exit 0 ;;
+  check-deps)     check_deps ;;
+  review)         ;;  # continue below
+  "")             usage; exit 2 ;;
+  *)              echo "Unknown command: $COMMAND" >&2; usage; exit 2 ;;
+esac
+
+# ── review options ─────────────────────────────────────────────────────────────
+DIFF_FILE=""
+CONFIG_FILE=""
+STANDARDS_ROOT="$PWD"
+DEEP=false
+ENSEMBLE=""
+PR_BRANCH=""
+PASS_RATE=""
+REPO_ROOT=""
+MOCK_STAGE1=""
+EXTRA_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --diff)            DIFF_FILE="$2"; shift 2 ;;
+    --config)          CONFIG_FILE="$2"; shift 2 ;;
+    --standards-root)  STANDARDS_ROOT="$2"; shift 2 ;;
+    --deep)            DEEP=true; shift ;;
+    --ensemble)        ENSEMBLE="$2"; shift 2 ;;
+    --pr-branch|--review-branch) PR_BRANCH="$2"; shift 2 ;;
+    --pass-rate)       PASS_RATE="$2"; shift 2 ;;
+    --repo-root)       REPO_ROOT="$2"; shift 2 ;;
+    --mock-stage1)     MOCK_STAGE1="$2"; shift 2 ;;
+    --help|-h)         usage; exit 0 ;;
+    *) echo "[ai-quality-review] Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+# ── Locate config ──────────────────────────────────────────────────────────────
+if [[ -z "$CONFIG_FILE" ]]; then
+  if [[ -f "$PWD/ai-quality-review.config.json" ]]; then
+    CONFIG_FILE="$PWD/ai-quality-review.config.json"
+  elif [[ -f "${HOME}/.config/ai-quality-review/config.json" ]]; then
+    CONFIG_FILE="${HOME}/.config/ai-quality-review/config.json"
+  fi
+fi
+
+# ── Build standards manifest ──────────────────────────────────────────────────
+# Resolve rule file paths from config (relative to standards-root)
+STANDARDS_MANIFEST_TMP=""
+
+if [[ -n "$CONFIG_FILE" && -f "$CONFIG_FILE" ]]; then
+  STANDARDS_MANIFEST_TMP=$(mktemp /tmp/aiqr-manifest-XXXXXX)
+  python3 - "$CONFIG_FILE" "$STANDARDS_ROOT" "$STANDARDS_MANIFEST_TMP" << 'PYEOF'
+import sys, json, os
+
+config_path, standards_root, manifest_path = sys.argv[1], sys.argv[2], sys.argv[3]
+
+with open(config_path) as f:
+    config = json.load(f)
+
+standards = config.get('standards', {})
+context_specs  = standards.get('context', [])
+dim_rules_spec = standards.get('dimension_map', {})
+
+def resolve(rel):
+    if os.path.isabs(rel):
+        return rel
+    return os.path.join(standards_root, rel)
+
+context_files = []
+for spec in context_specs:
+    if isinstance(spec, str):
+        abs_path = resolve(spec)
+        label = os.path.basename(spec)
+    else:
+        abs_path = resolve(spec.get('path', ''))
+        label = spec.get('label', os.path.basename(abs_path))
+    if os.path.isfile(abs_path):
+        context_files.append({'label': label, 'path': abs_path})
+    else:
+        sys.stderr.write(f'[ai-quality-review] ⚠️  context file not found: {abs_path}\n')
+
+dimension_rules = {}
+for dim, spec in dim_rules_spec.items():
+    if isinstance(spec, str):
+        abs_path = resolve(spec)
+        label = os.path.basename(spec)
+    else:
+        abs_path = resolve(spec.get('path', ''))
+        label = spec.get('label', os.path.basename(abs_path))
+    if os.path.isfile(abs_path):
+        dimension_rules[dim] = {'label': label, 'path': abs_path}
+    else:
+        sys.stderr.write(f'[ai-quality-review] ⚠️  dimension rule file not found ({dim}): {abs_path}\n')
+
+manifest = {'context_files': context_files, 'dimension_rules': dimension_rules}
+with open(manifest_path, 'w') as f:
+    json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+sys.stderr.write(f'[ai-quality-review] Standards manifest: {len(context_files)} context files, {len(dimension_rules)} dimension rules\n')
+PYEOF
+fi
+
+cleanup_manifest() {
+  [[ -n "$STANDARDS_MANIFEST_TMP" ]] && rm -f "$STANDARDS_MANIFEST_TMP" 2>/dev/null || true
+}
+# Note: no EXIT trap — exec replaces the process so traps never fire.
+# cleanup_manifest is called explicitly before each exec path below.
+
+# ── Auto-detect repo root ──────────────────────────────────────────────────────
+if [[ -z "$REPO_ROOT" ]]; then
+  REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo "$PWD")
+fi
+
+# ── Build call arguments ───────────────────────────────────────────────────────
+CALL_ARGS=()
+
+[[ -n "$DIFF_FILE" ]] && CALL_ARGS+=(--diff "$DIFF_FILE")
+# --config is consumed here to build the manifest; not forwarded to engine scripts
+[[ -n "$STANDARDS_MANIFEST_TMP" && -f "$STANDARDS_MANIFEST_TMP" ]] && CALL_ARGS+=(--standards-manifest "$STANDARDS_MANIFEST_TMP")
+[[ -n "$REPO_ROOT" ]] && CALL_ARGS+=(--repo-root "$REPO_ROOT")
+[[ -n "$PASS_RATE" ]] && CALL_ARGS+=(--pass-rate "$PASS_RATE")
+
+if [[ -n "$PR_BRANCH" ]]; then
+  DEEP=true
+  CALL_ARGS+=(--review-branch "$PR_BRANCH")
+fi
+
+if [[ "$DEEP" == "true" || -n "$MOCK_STAGE1" ]]; then
+  # Deep mode — call score-detect-std.sh directly
+  [[ -n "$MOCK_STAGE1" ]] && CALL_ARGS+=(--mock-stage1 "$MOCK_STAGE1")
+  [[ -n "$ENSEMBLE" ]] && CALL_ARGS+=(--stage1-runs "$ENSEMBLE")
+  cleanup_manifest
+  exec "$DETECT_STD_SH" "${CALL_ARGS[@]}"
+else
+  # Light mode — call score.sh
+  cleanup_manifest
+  exec "$SCORE_SH" "${CALL_ARGS[@]}"
+fi

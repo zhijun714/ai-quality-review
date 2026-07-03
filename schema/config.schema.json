@@ -1,0 +1,92 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "ai-quality-review configuration",
+  "type": "object",
+  "properties": {
+    "pass_rate": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0,
+      "default": 0.7,
+      "description": "Fraction of possible_max score required to pass (e.g. 0.7 = 70%)"
+    },
+    "min_dimension": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 5,
+      "default": 2,
+      "description": "Minimum score per dimension; any dimension below this flags"
+    },
+    "ensemble_runs": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 1,
+      "description": "Number of runs in light-mode ensemble (min score across runs)"
+    },
+    "deep_ensemble_runs": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 3,
+      "description": "Number of Stage1 runs in deep-mode ensemble (union-dedup)"
+    },
+    "ensemble_top_per_dim": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 3,
+      "description": "Max findings shown per dimension in the report"
+    },
+    "max_turns": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 12,
+      "description": "Max claude CLI turns per run"
+    },
+    "max_budget_usd": {
+      "type": "number",
+      "minimum": 0.01,
+      "default": 1.0,
+      "description": "Max USD budget per light-mode run (Stage2 uses max_budget_s2)"
+    },
+    "escalate_on_critical": {
+      "type": "boolean",
+      "default": true,
+      "description": "Force WARNING even if total score passes when any critical finding exists"
+    },
+    "standards": {
+      "type": "object",
+      "description": "Project standards files. All paths relative to --standards-root (default: cwd).",
+      "properties": {
+        "context": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "type": "string" },
+              {
+                "type": "object",
+                "properties": {
+                  "path":  { "type": "string" },
+                  "label": { "type": "string" }
+                },
+                "required": ["path"]
+              }
+            ]
+          },
+          "description": "Files injected as project context into both Stage1 and Stage2 prompts"
+        },
+        "dimension_map": {
+          "type": "object",
+          "description": "Per-dimension rule files. Missing dimensions default to generic evaluation.",
+          "properties": {
+            "architecture": { "oneOf": [{ "type": "string" }, { "type": "object" }] },
+            "correctness":  { "oneOf": [{ "type": "string" }, { "type": "object" }] },
+            "naming":       { "oneOf": [{ "type": "string" }, { "type": "object" }] },
+            "boundary":     { "oneOf": [{ "type": "string" }, { "type": "object" }] },
+            "duplication":  { "oneOf": [{ "type": "string" }, { "type": "object" }] },
+            "testing":      { "oneOf": [{ "type": "string" }, { "type": "object" }] }
+          }
+        }
+      }
+    }
+  },
+  "additionalProperties": false
+}

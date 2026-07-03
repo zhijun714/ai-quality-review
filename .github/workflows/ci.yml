@@ -1,0 +1,114 @@
+name: ai-quality-review CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  fixture-tests:
+    name: Fixture Tests (T1-T6)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get install -y jq
+          pip install --quiet --upgrade pip
+
+      - name: Make scripts executable
+        run: |
+          chmod +x bin/ai-quality-review
+          chmod +x engine/scripts/score.sh
+          chmod +x engine/scripts/score-detect-std.sh
+          chmod +x engine/scripts/score-common.py
+          chmod +x engine/scripts/filter-diff.py
+
+      - name: T1 - CLI help works
+        run: |
+          ./bin/ai-quality-review --help
+
+      - name: T2 - Empty diff exits with error
+        run: |
+          cat /dev/null | ./bin/ai-quality-review review && exit 1 || true
+          echo "T2 passed: empty diff returns non-zero"
+
+      - name: T3 - filter-diff.py filters correctly
+        run: |
+          python3 engine/scripts/filter-diff.py \
+            --stage1 fixtures/mock-stage1.json \
+            --diff fixtures/correctness-bug.diff \
+            --output /tmp/filtered.diff
+          # Verify output is non-empty
+          [ -s /tmp/filtered.diff ] || { echo "T3 FAIL: filtered diff is empty"; exit 1; }
+          echo "T3 passed: filter-diff.py produced non-empty output"
+
+      - name: T4 - score-common.py pass-rate formula
+        run: |
+          python3 -c "
+          import subprocess, json, sys
+          stage2 = {'scores': {d: {'score': 5, 'reason': 'ok', 'findings': []} for d in ['architecture','correctness','naming','boundary','duplication','testing']}, 'summary': 'ok', 'non_diff_notes': ''}
+          r = subprocess.run(['python3','engine/scripts/score-common.py','finalize','--pass-rate','0.7'], input=json.dumps(stage2), capture_output=True, text=True)
+          assert r.returncode == 0, r.stderr
+          out = json.loads(r.stdout)
+          assert out['possible_max'] == 30, f'possible_max={out[\"possible_max\"]}'
+          assert out['threshold'] == 21, f'threshold={out[\"threshold\"]} (expected ceil(30*0.7)=21)'
+          assert out['total'] == 30 and out['status'] == 'pass'
+          print(f'T4 passed: possible_max={out[\"possible_max\"]} threshold={out[\"threshold\"]} status={out[\"status\"]}')
+          "
+
+      - name: T5 - score-common.py N/A dimension excluded from total
+        run: |
+          python3 -c "
+          import subprocess, json, sys
+          stage2 = {'scores': {'architecture': {'score': 4, 'reason': 'ok', 'findings': []}, 'correctness': {'score': 4, 'reason': 'ok', 'findings': []}, 'naming': {'score': None, 'reason': 'N/A', 'findings': []}, 'boundary': {'score': 4, 'reason': 'ok', 'findings': []}, 'duplication': {'score': 4, 'reason': 'ok', 'findings': []}, 'testing': {'score': 4, 'reason': 'ok', 'findings': []}}, 'summary': 'ok', 'non_diff_notes': ''}
+          r = subprocess.run(['python3','engine/scripts/score-common.py','finalize','--pass-rate','0.7'], input=json.dumps(stage2), capture_output=True, text=True)
+          assert r.returncode == 0, r.stderr
+          out = json.loads(r.stdout)
+          assert out['possible_max'] == 25, f'possible_max={out[\"possible_max\"]} (expected 25 for 5 scored dims)'
+          assert out['threshold'] == 18, f'threshold={out[\"threshold\"]} (expected ceil(25*0.7)=18)'
+          assert out['total'] == 20 and out['status'] == 'pass'
+          print(f'T5 passed: 5 scored dims, possible_max={out[\"possible_max\"]}, threshold={out[\"threshold\"]}')
+          "
+
+      - name: T6 - finalize pipeline produces valid JSON with stage1_trace
+        run: |
+          python3 -c "
+          import subprocess, json, sys
+          stage2 = {
+            'scores': {
+              'architecture': {'score': 2, 'reason': 'singleton broken', 'findings': [{'desc': 'test', 'severity': 'critical', 'symbol': 'EventBusService.getInstance'}]},
+              'correctness':  {'score': 5, 'reason': 'ok', 'findings': []},
+              'naming':       {'score': None, 'reason': 'N/A', 'findings': []},
+              'boundary':     {'score': 4, 'reason': 'minor', 'findings': []},
+              'duplication':  {'score': 5, 'reason': 'ok', 'findings': []},
+              'testing':      {'score': 1, 'reason': 'no tests', 'findings': [{'desc': 'no singleton test', 'severity': 'critical', 'symbol': 'EventBusService'}]}
+            },
+            'summary': 'test summary', 'non_diff_notes': '',
+            'stage1_trace': [
+              {'id': 'S1-001', 'disposition': 'scored', 'dim': 'architecture', 'severity': 'critical', 'symbol': 'EventBusService.getInstance'},
+              {'id': 'S1-002', 'disposition': 'scored', 'dim': 'testing', 'severity': 'critical', 'symbol': 'EventBusService'},
+              {'id': 'S1-003', 'disposition': 'scored', 'dim': 'boundary', 'severity': 'minor', 'symbol': 'EventBusService.emit'}
+            ]
+          }
+          r = subprocess.run(['python3','engine/scripts/score-common.py','finalize','--pass-rate','0.7','--escalate-on-critical'], input=json.dumps(stage2), capture_output=True, text=True)
+          assert r.returncode == 0, r.stderr
+          out = json.loads(r.stdout)
+          # 5 scored dims (naming=None excluded): total=2+5+4+5+1=17, possible_max=25, threshold=ceil(25*0.7)=18
+          assert out['total'] == 17, f'total={out[\"total\"]} (expected 17)'
+          assert out['possible_max'] == 25 and out['threshold'] == 18
+          assert out['status'] == 'warning' and len(out['stage1_trace']) == 3
+          print(f'T6 passed: total={out[\"total\"]}/{out[\"possible_max\"]} threshold={out[\"threshold\"]} status={out[\"status\"]} trace_count=3')
+          "
+
+      - name: Summary
+        if: always()
+        run: echo "All fixture tests completed"
